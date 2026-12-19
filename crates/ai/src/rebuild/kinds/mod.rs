@@ -8,6 +8,7 @@ mod app;
 pub mod carry_over;
 mod game;
 pub mod mechanics;
+pub mod mobile;
 pub mod own;
 pub mod plugin_check;
 pub mod runs;
@@ -19,6 +20,7 @@ mod website_language;
 pub use app::{AppKind, CONSOLE_BRIEF, RUNS_BRIEF};
 pub use game::{CreditsCheck, GameKind};
 pub use mechanics::MechanicsCheck;
+pub use mobile::{EmulatorReadyCheck, MobileKind, SimulatorReadyCheck};
 pub use runs::RunsCheck;
 pub use screenshot::ScreenshotCheck;
 pub use self_test::SelfTestCheck;
@@ -414,9 +416,9 @@ impl Default for KindRegistry {
 }
 
 impl KindRegistry {
-    /// Website, game and app.
+    /// Website, game, app and mobile.
     pub fn built_in() -> KindRegistry {
-        KindRegistry { kinds: vec![Arc::new(WebsiteKind), Arc::new(GameKind), Arc::new(AppKind)] }
+        KindRegistry { kinds: vec![Arc::new(WebsiteKind), Arc::new(GameKind), Arc::new(AppKind), Arc::new(MobileKind)] }
     }
 
     /// Add a kind, or replace the one with the same id.

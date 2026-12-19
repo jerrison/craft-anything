@@ -2,6 +2,7 @@
 //! Ghidra's analysis in Deep mode) and write the notes the builder reads.
 
 use super::*;
+use craft_anything_engine::mobile_study::{InputMode, ScreenObservation, StudySource, UiElement, fuse, redact_for_study};
 
 /// An Electron program is the Chromium and Node runtime, and analysing that takes hours: the app's
 /// own logic is the JavaScript in `resources/app.asar` beside it, which the study maps (#947).
@@ -96,6 +97,7 @@ impl Worker {
                     self.how_it_works(ws, &url)?;
                 }
             }
+            TargetRef::Local { path } if kind.id() == kinds::MobileKind::ID => self.study_mobile(ws, &path, deep)?,
             TargetRef::Local { path } if !deep => self.study_from_outside(ws, &path)?,
             TargetRef::Local { path } => {
                 self.step(ws, Step::Study, Status::Inspecting, "Looking inside it (nothing is run)…")?;
@@ -185,6 +187,93 @@ impl Worker {
         }
         ws.manifest.capture_deep = Some(deep);
         ws.save()?;
+        Ok(())
+    }
+
+    /// Phone apps: fuse what is at hand into capture/study.json — supplied pictures (a folder
+    /// target, or a `screenshots/` folder beside the package), the package itself in Deep mode
+    /// (its bundle's name, screens and assets, extracted to capture/original-bundle/), and a
+    /// note on live hosts for live sessions to fuse in later. Nothing here runs the original.
+    pub(super) fn study_mobile(&mut self, ws: &mut Workspace, path: &Path, deep: bool) -> Result<(), ToolError> {
+        self.step(ws, Step::Study, Status::Inspecting, "Studying the phone app: pictures, the package, and live hosts…")?;
+        let capture = ws.capture_dir();
+        std::fs::create_dir_all(&capture).map_err(|error| ToolError::io(capture.display(), error))?;
+        let mut sources: Vec<StudySource> = Vec::new();
+        let mut observations: Vec<ScreenObservation> = Vec::new();
+        let mut notes = format!("# Study of {}\n\n", path.display());
+
+        let supplied_dir = if path.is_dir() && !path.extension().is_some_and(|ext| ext == "app") {
+            Some(path.to_path_buf())
+        } else {
+            path.parent().map(|parent| parent.join("screenshots")).filter(|dir| dir.is_dir())
+        };
+        if let Some(dir) = supplied_dir {
+            let pictures = supplied_pictures(&dir);
+            if !pictures.is_empty() {
+                let count = pictures.len();
+                sources.push(StudySource {
+                    id: "supplied".into(),
+                    mode: InputMode::Supplied,
+                    label: format!("{} supplied picture(s) from {}", count, dir.display()),
+                    captured_at_ms: None,
+                });
+                observations.extend(pictures.into_iter().map(|picture| ScreenObservation {
+                    source_id: "supplied".into(),
+                    screen: picture.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "screen".into()),
+                    title: None,
+                    elements: Vec::new(),
+                    screenshot: Some(picture.display().to_string()),
+                    network: Vec::new(),
+                }));
+                notes.push_str(&format!("Supplied pictures: {count} in {}.\n\n", dir.display()));
+            }
+        }
+
+        if deep {
+            match binary_observation(path, &capture.join("original-bundle")) {
+                Ok((source, observation, extracted)) => {
+                    notes.push_str(&format!(
+                        "Package studied: {}. {extracted} bundle file(s) are kept in capture/original-bundle/ for checking names and screens.\n\n",
+                        source.label
+                    ));
+                    sources.push(source);
+                    observations.push(observation);
+                }
+                Err(problem) => {
+                    notes.push_str(&format!("The package could not be studied inside ({problem}); the Study holds only what was seen from outside.\n\n"))
+                }
+            }
+        } else {
+            notes.push_str("Clean room: the package itself was not opened. Deep mode adds its account as the binary source.\n\n");
+        }
+
+        match self.call("apple_hosts_list", json!({})) {
+            Ok(ToolOutput::Evidence(evidence)) => {
+                let hosts = evidence.result.get("count").and_then(Value::as_u64).unwrap_or(0);
+                notes.push_str(&format!(
+                    "Live hosts on this computer: {hosts} (apple_hosts_list). Live sessions fuse in with apple_screen_capture, app_explorer_observe and app_study_fuse; nothing live is invented here.\n\n"
+                ));
+            }
+            Ok(ToolOutput::Value(_)) => {
+                notes.push_str("Live iOS hosts could not be listed here; live sessions can still be fused in when a host is available.\n\n")
+            }
+            Err(error) => notes.push_str(&format!(
+                "Live iOS hosts could not be listed here ({}); live sessions can still be fused in when a host is available.\n\n",
+                error.message
+            )),
+        }
+
+        let observations: Vec<ScreenObservation> = observations.into_iter().map(redact_for_study).collect();
+        let study = fuse(sources, observations);
+        let study_text =
+            serde_json::to_string_pretty(&study).map_err(|error| ToolError::internal(format!("The Study could not be written as JSON: {error}")))?;
+        craft_anything_engine::project::write_atomic(&capture.join("study.json"), study_text.as_bytes())?;
+        notes.push_str(&format!(
+            "Fused Study: {} screen(s), {} conflict(s) (live observation wins; losing evidence is kept in study.json).\n",
+            study.screens.len(),
+            study.conflicts.len()
+        ));
+        craft_anything_engine::project::write_atomic(&capture.join("README.md"), notes.as_bytes())?;
         Ok(())
     }
 
@@ -431,4 +520,169 @@ pub(super) fn describe(out: &ToolOutput) -> String {
 pub(super) fn log_reopen_failure(url: &str, e: &ToolError) {
     // Only the error's code: its text can repeat a local path or a credential.
     log::warn!("Opening {} again failed: {:?}", crate::detect::shown_address(url), e.code);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mobile study helpers
+
+const MAX_SUPPLIED_PICTURES: usize = 100;
+const MAX_BUNDLE_FILES: usize = 2000;
+const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The picture files directly in a supplied folder, in name order, bounded.
+fn supplied_pictures(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut pictures: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path.extension().is_some_and(|ext| matches!(ext.to_string_lossy().to_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        })
+        .collect();
+    pictures.sort();
+    pictures.truncate(MAX_SUPPLIED_PICTURES);
+    pictures
+}
+
+fn plist_string<'a>(dict: &'a [(String, craft_anything_formats::plist::Value)], key: &str) -> Option<&'a str> {
+    dict.iter().find(|(name, _)| name == key).and_then(|(_, value)| match value {
+        craft_anything_formats::plist::Value::String(text) => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+/// The binary source's account of a package or bundle folder: the app's name, its bundle
+/// id, and one element per bundled screen file (`.nib`, `.storyboardc`, Android layouts).
+/// The bundle's files are extracted under `extract_to` (bounded) for Deep-mode checking.
+fn binary_observation(path: &Path, extract_to: &Path) -> Result<(StudySource, ScreenObservation, u64), String> {
+    use craft_anything_formats::zip;
+    let source = |label: String| StudySource { id: "binary".into(), mode: InputMode::Binary, label, captured_at_ms: None };
+    let lower = path.to_string_lossy().to_lowercase();
+
+    if path.is_dir() {
+        // An unpacked .app bundle: Info.plist at its root, screen files beside it.
+        let plist_bytes = std::fs::read(path.join("Info.plist")).map_err(|error| error.to_string())?;
+        let dict = match craft_anything_formats::plist::parse(&plist_bytes).map_err(|error| error.to_string())? {
+            craft_anything_formats::plist::Value::Dict(dict) => dict,
+            _ => return Err("the bundle's Info.plist is not a dictionary".into()),
+        };
+        let name = plist_string(&dict, "CFBundleDisplayName").or_else(|| plist_string(&dict, "CFBundleName")).unwrap_or("App").to_string();
+        let mut elements = Vec::new();
+        if let Some(bundle_id) = plist_string(&dict, "CFBundleIdentifier") {
+            elements.push(UiElement { role: "bundle-id".into(), label: bundle_id.to_string(), value: None, frame: None });
+        }
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let entry_name = entry.file_name().to_string_lossy().into_owned();
+                if entry_name.ends_with(".nib") || entry_name.ends_with(".storyboardc") {
+                    elements.push(UiElement { role: "screen-file".into(), label: entry_name, value: None, frame: None });
+                }
+            }
+        }
+        let observation =
+            ScreenObservation { source_id: "binary".into(), screen: name.clone(), title: Some(name.clone()), elements, screenshot: None, network: Vec::new() };
+        return Ok((source(format!("{name} bundle folder")), observation, 0));
+    }
+
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let archive = zip::parse(&bytes, 20_000).map_err(|error| error.to_string())?;
+    let mut elements = Vec::new();
+    let mut extracted = 0u64;
+    let mut total_bytes = 0u64;
+
+    if lower.ends_with(".ipa") {
+        let bundle = archive
+            .entries
+            .iter()
+            .find_map(|entry| entry.name.strip_prefix("Payload/").and_then(|rest| rest.split('/').next()).filter(|name| name.ends_with(".app")))
+            .ok_or("no app bundle under Payload/")?
+            .to_string();
+        let info_name = format!("Payload/{bundle}/Info.plist");
+        let info_entry = archive.entries.iter().find(|entry| entry.name == info_name).ok_or("the bundle has no Info.plist")?;
+        let info_bytes = zip::read_entry(&bytes, info_entry, 1 << 20).map_err(|error| error.to_string())?;
+        let dict = match craft_anything_formats::plist::parse(&info_bytes).map_err(|error| error.to_string())? {
+            craft_anything_formats::plist::Value::Dict(dict) => dict,
+            _ => return Err("the bundle's Info.plist is not a dictionary".into()),
+        };
+        let name = plist_string(&dict, "CFBundleDisplayName").or_else(|| plist_string(&dict, "CFBundleName")).unwrap_or("App").to_string();
+        if let Some(bundle_id) = plist_string(&dict, "CFBundleIdentifier") {
+            elements.push(UiElement { role: "bundle-id".into(), label: bundle_id.to_string(), value: None, frame: None });
+        }
+        for entry in &archive.entries {
+            let rest = entry.name.strip_prefix("Payload/").unwrap_or(&entry.name);
+            if (entry.name.ends_with(".nib") || entry.name.ends_with(".storyboardc")) && rest.starts_with(&bundle) {
+                elements.push(UiElement {
+                    role: "screen-file".into(),
+                    label: entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string(),
+                    value: None,
+                    frame: None,
+                });
+            }
+        }
+        extracted = extract_entries(&bytes, &archive, extract_to, &format!("Payload/{bundle}/"), &mut total_bytes)?;
+        let observation =
+            ScreenObservation { source_id: "binary".into(), screen: name.clone(), title: Some(name.clone()), elements, screenshot: None, network: Vec::new() };
+        Ok((source(format!("{name} package ({bundle})")), observation, extracted))
+    } else if lower.ends_with(".apk") {
+        if !archive.entries.iter().any(|entry| entry.name == "AndroidManifest.xml") {
+            return Err("no AndroidManifest.xml".into());
+        }
+        let layouts = archive.entries.iter().filter(|entry| entry.name.starts_with("res/layout") && entry.name.ends_with(".xml")).count();
+        elements.push(UiElement { role: "layouts".into(), label: format!("{layouts} layout file(s)"), value: None, frame: None });
+        for entry in &archive.entries {
+            if entry.name.starts_with("res/layout") && entry.name.ends_with(".xml") {
+                elements.push(UiElement {
+                    role: "screen-file".into(),
+                    label: entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string(),
+                    value: None,
+                    frame: None,
+                });
+            }
+        }
+        extracted = extract_entries(&bytes, &archive, extract_to, "", &mut total_bytes)?;
+        let name = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "App".into());
+        let observation =
+            ScreenObservation { source_id: "binary".into(), screen: name.clone(), title: Some(name.clone()), elements, screenshot: None, network: Vec::new() };
+        Ok((source(format!("{name} package (APK)")), observation, extracted))
+    } else {
+        Err("not an .ipa, .apk or .app bundle".into())
+    }
+}
+
+/// Extract the entries under `prefix` into `extract_to`, bounded by file count and total
+/// bytes, refusing names that would escape the folder. Returns the file count written.
+fn extract_entries(
+    bytes: &[u8],
+    archive: &craft_anything_formats::zip::ZipArchive,
+    extract_to: &Path,
+    prefix: &str,
+    total_bytes: &mut u64,
+) -> Result<u64, String> {
+    use craft_anything_formats::zip;
+    let mut written = 0u64;
+    for entry in &archive.entries {
+        if written >= MAX_BUNDLE_FILES as u64 || *total_bytes >= MAX_BUNDLE_BYTES {
+            break;
+        }
+        let Some(rest) = entry.name.strip_prefix(prefix) else { continue };
+        if rest.is_empty() || entry.is_dir {
+            continue;
+        }
+        if rest.split('/').any(|part| part == ".." || part.is_empty()) {
+            continue;
+        }
+        let Ok(data) = zip::read_entry(bytes, entry, MAX_BUNDLE_BYTES) else { continue };
+        *total_bytes += data.len() as u64;
+        if *total_bytes > MAX_BUNDLE_BYTES {
+            break;
+        }
+        let target = extract_to.join(rest);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&target, &data).map_err(|error| error.to_string())?;
+        written += 1;
+    }
+    Ok(written)
 }

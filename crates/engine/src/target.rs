@@ -73,6 +73,8 @@ pub enum TargetKind {
     Managed,
     Wasm,
     Apk,
+    /// An iOS app package (`.ipa`): a ZIP holding `Payload/<App>.app/`.
+    Ipa,
     Dex,
     Jar,
     /// A single Java `.class` file.
@@ -109,6 +111,7 @@ impl TargetKind {
             TargetKind::Managed => "A .NET program (C#, F# or VB)",
             TargetKind::Wasm => "A WebAssembly module (code that runs in a browser)",
             TargetKind::Apk => "An Android app",
+            TargetKind::Ipa => "An iPhone or iPad app",
             TargetKind::Dex => "Android app code (DEX)",
             TargetKind::Jar => "A Java program",
             TargetKind::JavaClass => "Java program code (one class)",
@@ -195,17 +198,32 @@ pub fn sniff(bytes: &[u8], name: &str) -> TargetKind {
     }
 }
 
-/// A ZIP is an APK or a JAR by its name, then an APK by its manifest.
+/// A ZIP is an APK or a JAR by its name, then an APK by its manifest. An IPA is a ZIP whose
+/// bundle sits under `Payload/`; the extension decides first, then that layout.
 fn sniff_zip(bytes: &[u8], lower: &str) -> TargetKind {
     if lower.ends_with(".apk") || lower.ends_with(".aab") || lower.ends_with(".xapk") {
         TargetKind::Apk
+    } else if lower.ends_with(".ipa") {
+        TargetKind::Ipa
     } else if lower.ends_with(".jar") || lower.ends_with(".war") {
         TargetKind::Jar
     } else if craft_anything_formats::zip_has_entry(bytes, "AndroidManifest.xml") {
         TargetKind::Apk
+    } else if zip_is_ipa(bytes) {
+        TargetKind::Ipa
     } else {
         TargetKind::Zip
     }
+}
+
+/// Whether a ZIP holds an app bundle under `Payload/` (the `.ipa` layout), looking at the
+/// first entries only: a bundle directory is among them in any real package.
+fn zip_is_ipa(bytes: &[u8]) -> bool {
+    let Ok(archive) = craft_anything_formats::zip::parse(bytes, 512) else { return false };
+    archive.entries.iter().any(|entry| {
+        let Some(rest) = entry.name.strip_prefix("Payload/") else { return false };
+        rest.split('/').next().is_some_and(|bundle| bundle.len() > ".app".len() && bundle.ends_with(".app"))
+    })
 }
 
 /// The kinds the shared table has no signature for, told apart by name and content.
@@ -362,6 +380,11 @@ mod tests {
         assert_eq!(sniff(b"\0asm\x01\0\0\0", "m"), TargetKind::Wasm);
         assert_eq!(sniff(b"dex\n035\0", "classes.dex"), TargetKind::Dex);
         assert_eq!(sniff(b"PK\x03\x04", "app.apk"), TargetKind::Apk);
+        assert_eq!(sniff(b"PK\x03\x04", "app.ipa"), TargetKind::Ipa);
+        let ipa = craft_anything_testkit::electron::zip_stored(&[("Payload/Demo.app/Info.plist", b"<plist/>"), ("Payload/Demo.app/Demo", b"\xcf\xfa\xed\xfe")]);
+        assert_eq!(sniff(&ipa, "download.bin"), TargetKind::Ipa);
+        assert_eq!(TargetKind::Ipa.id(), "ipa");
+        assert!(TargetKind::Ipa.plain().contains("iPhone"));
         assert_eq!(sniff(b"bplist00", "Info.plist"), TargetKind::Plist);
         assert_eq!(sniff(b"SQLite format 3\0\x10\x00", "app.db"), TargetKind::Sqlite);
         assert_eq!(sniff(b"\xcf\xfa\xed\xfe\x07\0\0\x01", "tool"), TargetKind::MachO);

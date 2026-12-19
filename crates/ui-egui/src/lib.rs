@@ -3036,7 +3036,7 @@ pub fn kind_icon(k: TargetKind) -> &'static str {
         TargetKind::Elf | TargetKind::Pe | TargetKind::MachO | TargetKind::MachOFat | TargetKind::DosCom | TargetKind::RawBinary => "cpu",
         TargetKind::Managed | TargetKind::Jar | TargetKind::JavaClass => "boxes",
         TargetKind::Wasm => "binary",
-        TargetKind::Apk | TargetKind::Dex => "smartphone",
+        TargetKind::Apk | TargetKind::Dex | TargetKind::Ipa => "smartphone",
         TargetKind::Zip | TargetKind::Asar => "package",
         TargetKind::Directory => "folder",
         TargetKind::Script => "file-code",
