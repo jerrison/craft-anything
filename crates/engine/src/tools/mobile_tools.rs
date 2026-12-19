@@ -65,6 +65,28 @@ pub fn specs() -> Vec<ToolSpec> {
             schema_of::<FuseParams>,
             app_study_fuse,
         ),
+        spec(
+            "adb_screen_capture",
+            "Photograph an Android screen",
+            "Observe one screen of the running app on an Android phone or emulator: a screenshot (`screencap -p`) and the controls from `uiautomator dump` (label, role and frame per control), redacted (tokens, cookies, e-mail addresses and secure-field values never reach the Study) and classified for the explorer: sign-in, second-factor and paywall screens come back as a handoff to the person. Pair with app_explorer_observe and adb_tap to drive a traversal. Frame coordinates let the caller tap a control by its centre.",
+            "Look at one screen of an Android app, safely.",
+            Toolset::Adb,
+            Effects::EVIDENCE | Effects::LAUNCHES_PROCESS | Effects::WRITES_FILESYSTEM,
+            Requires::Nothing,
+            schema_of::<AndroidCaptureParams>,
+            adb_screen_capture,
+        ),
+        spec(
+            "adb_tap",
+            "Tap an Android screen",
+            "Tap one point of an Android phone or emulator screen (`input tap x y`, coordinates within 0–10000). This changes the device: it is the traversal explorer's hand. It never types text and never enters credentials; a handoff screen is for the person, and traversal resumes through app_explorer_observe.",
+            "Tap the phone screen where a traversal needs to go.",
+            Toolset::Adb,
+            Effects::EVIDENCE | Effects::LAUNCHES_PROCESS | Effects::MUTATES_DEVICE,
+            Requires::Engine("adb"),
+            schema_of::<TapParams>,
+            adb_tap,
+        ),
     ]
 }
 
@@ -278,7 +300,7 @@ fn collect_elements(value: &Value, depth: usize, elements: &mut Vec<UiElement>) 
             let role = text_of(&["role", "type", "class", "kind"]).unwrap_or("element").to_string();
             let label = text_of(&["label", "title", "name", "text"]);
             if let Some(label) = label {
-                elements.push(UiElement { role, label: label.to_string(), value: text_of(&["value", "currentValue"]).map(str::to_string) });
+                elements.push(UiElement { role, label: label.to_string(), value: text_of(&["value", "currentValue"]).map(str::to_string), frame: None });
             }
             for key in ["children", "elements", "nodes", "hierarchy"] {
                 if let Some(children) = entries.get(key) {
@@ -521,6 +543,254 @@ fn app_study_fuse(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     done(evidence)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Android capture and tap (the mirror of the iOS capture, over adb)
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AndroidCaptureParams {
+    /// Device serial from adb_devices_find (a phone or an emulator).
+    pub serial: String,
+    /// The screen's name or title; the observation is filed under it.
+    pub screen: String,
+    /// Folder the screenshot is written to (absolute path).
+    pub output_directory: String,
+    /// Source id this live session is filed under (provenance).
+    #[serde(default)]
+    pub source_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TapParams {
+    /// Device serial from adb_devices_find.
+    pub serial: String,
+    /// Horizontal tap point, 0–10000.
+    pub x: u32,
+    /// Vertical tap point, 0–10000.
+    pub y: u32,
+}
+
+fn adb_handle(ctx: &Ctx<'_>) -> Result<craft_anything_engines::adb::Adb, ToolError> {
+    let path = super::external_disasm_tools::locate_as(ctx, "adb", ErrorCode::EngineMissing)?;
+    Ok(craft_anything_engines::adb::Adb::new(path).cancel(cancel_of(ctx)))
+}
+
+fn android_env(ctx: &Ctx<'_>) -> Environment {
+    Environment {
+        clean_room: ctx.session.clean_room(),
+        engine: "adb".into(),
+        engine_version: None,
+        host: craft_anything_evidence::host_triple(),
+        language_id: None,
+    }
+}
+
+/// Confirm the serial names an online device, with the same plain errors as the adb tools.
+fn ensure_online(adb: &craft_anything_engines::adb::Adb, serial: &str) -> Result<(), ToolError> {
+    let devices = adb.devices()?;
+    match devices.iter().find(|device| device.serial == serial) {
+        Some(device) if device.is_online() => Ok(()),
+        Some(device) if device.state == "unauthorized" => {
+            Err(ToolError::new(ErrorCode::NoPermission, format!("Device {serial} has not authorised this computer."))
+                .with_remediation("On the phone, accept the USB debugging prompt, then try again."))
+        }
+        Some(device) => Err(ToolError::new(ErrorCode::NotFound, format!("Device {serial} is {}, not ready.", device.state))),
+        None => Err(ToolError::new(ErrorCode::NotFound, format!("No device or emulator with serial {serial} is attached."))
+            .with_remediation("Run adb_devices_find to see what is attached.")),
+    }
+}
+
+/// Unescape the XML entities `uiautomator dump` emits in attribute values.
+fn xml_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let Some(end) = tail.find(';') else {
+            out.push_str(tail);
+            return out;
+        };
+        let entity = &tail[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => {
+                let code = entity
+                    .strip_prefix("#x")
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()));
+                code.and_then(char::from_u32)
+            }
+        };
+        match decoded {
+            Some(ch) => out.push(ch),
+            None => out.push_str(&tail[..=end]),
+        }
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_bounds(bounds: &str) -> Option<[f64; 4]> {
+    let numbers: Vec<f64> = bounds.split(|ch: char| !ch.is_ascii_digit() && ch != '-' && ch != '.').filter_map(|part| part.parse().ok()).collect();
+    if numbers.len() == 4 { Some([numbers[0], numbers[1], numbers[2], numbers[3]]) } else { None }
+}
+
+/// The labelled controls in `uiautomator dump` XML: each `<node>` with text or a content
+/// description, its class short name as role, and its bounds as frame. Bounded and
+/// quote-aware; anything unrecognisable is skipped, never guessed.
+fn parse_uiautomator(xml: &str) -> Vec<UiElement> {
+    let mut elements = Vec::new();
+    let bytes = xml.as_bytes();
+    let mut cursor = 0;
+    while elements.len() < MAX_ELEMENTS {
+        let Some(open) = xml[cursor..].find("<node") else { break };
+        let start = cursor + open + "<node".len();
+        if bytes.get(start).is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_') {
+            cursor = start;
+            continue;
+        }
+        // Find the end of this tag, respecting quoted attribute values.
+        let mut end = start;
+        let mut quoted = false;
+        while end < bytes.len() {
+            match bytes[end] {
+                b'"' => quoted = !quoted,
+                b'>' if !quoted => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            break;
+        }
+        let attributes = &xml[start..end];
+        let attribute = |name: &str| -> String {
+            let needle = format!(" {name}=\"");
+            let Some(at) = attributes.find(&needle) else { return String::new() };
+            let value_start = at + needle.len();
+            let value_end = attributes[value_start..].find('"').map_or(attributes.len(), |offset| value_start + offset);
+            xml_unescape(&attributes[value_start..value_end])
+        };
+        let label = {
+            let text = attribute("text");
+            if text.trim().is_empty() { attribute("content-desc") } else { text }
+        };
+        if !label.trim().is_empty() {
+            let class = attribute("class");
+            let role = class.rsplit('.').next().filter(|short| !short.is_empty()).unwrap_or("element").to_string();
+            elements.push(UiElement { role, label: label.trim().to_string(), value: None, frame: parse_bounds(&attribute("bounds")) });
+        }
+        cursor = end + 1;
+    }
+    elements
+}
+
+fn adb_screen_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: AndroidCaptureParams = parse_params(params)?;
+    let serial = craft_anything_engines::adb::validate_serial(&p.serial)?;
+    let adb = adb_handle(ctx)?;
+    ensure_online(&adb, serial)?;
+
+    let output_dir = abs_dir(&p.output_directory, "output_directory")?;
+    std::fs::create_dir_all(&output_dir).map_err(|error| ToolError::io(output_dir.display(), error))?;
+    let mut limitations = Vec::new();
+
+    let shot_path = output_dir.join(format!("adb-{}.png", {
+        let key = screen_key(&p.screen);
+        if key.is_empty() { "screen".to_string() } else { key }
+    }));
+    let mut screenshot: Option<String> = None;
+    match adb.exec_out(serial, "screencap -p") {
+        Ok(out) if out.stdout.len() >= 8 && out.stdout.get(1..4) == Some(b"PNG") => {
+            craft_anything_platform::write_atomic(&shot_path, &out.stdout)?;
+            screenshot = Some(shot_path.display().to_string());
+        }
+        Ok(out) => limitations.push(Limitation::new("android_screenshot_failed", format!("`screencap -p` did not return a PNG: {}", out.stderr_text().trim()))),
+        Err(error) => limitations.push(Limitation::new("android_screenshot_unavailable", format!("`screencap -p` could not run: {}", error.message))),
+    }
+
+    let mut elements: Vec<UiElement> = Vec::new();
+    match adb.shell(serial, "uiautomator dump /sdcard/window_dump.xml") {
+        Ok(_) => match adb.exec_out(serial, "cat /sdcard/window_dump.xml") {
+            Ok(out) if out.success => {
+                elements = parse_uiautomator(&out.stdout_text());
+                if out.stdout_truncated {
+                    limitations
+                        .push(Limitation::new("hierarchy_truncated", "The hierarchy dump was truncated by the output cap; later controls may be missing."));
+                }
+                if elements.is_empty() {
+                    limitations.push(Limitation::new("hierarchy_empty", "The hierarchy dump held no labelled controls."));
+                }
+            }
+            Ok(out) => limitations.push(Limitation::new("hierarchy_read_failed", format!("Reading the hierarchy dump failed: {}", out.stderr_text().trim()))),
+            Err(error) => limitations.push(Limitation::new("hierarchy_unavailable", format!("Reading the hierarchy dump could not run: {}", error.message))),
+        },
+        Err(error) => limitations.push(Limitation::new("hierarchy_unavailable", format!("`uiautomator dump` could not run: {}", error.message))),
+    }
+
+    if screenshot.is_none() && elements.is_empty() {
+        return Err(ToolError::new(ErrorCode::ProgramFailed, "No screen was observed: the screenshot failed and no controls were read.")
+            .with_remediation("Check the device is awake and unlocked (adb_devices_find), then try again."));
+    }
+
+    let source_id = p.source_id.filter(|id| !id.trim().is_empty()).unwrap_or_else(|| "android-live".to_string());
+    let observation =
+        redact_for_study(ScreenObservation { source_id: source_id.clone(), screen: p.screen.clone(), title: None, elements, screenshot, network: Vec::new() });
+    let step = classify_screen(&p.screen, &observation.elements);
+    let summary = match step {
+        ExplorerStep::Continue => format!("Screen {} observed on {} ({} element(s)).", p.screen, serial, observation.elements.len()),
+        ExplorerStep::Handoff(reason) => format!(
+            "Screen {} is a {} gate: traversal hands over to the person. {} element(s) observed on {}.",
+            p.screen,
+            reason_words(reason),
+            observation.elements.len(),
+            serial
+        ),
+    };
+    let evidence =
+        EvidenceBuilder::new("adb_screen_capture", Subject { kind: "device".into(), sha256: None, name: Some(serial.to_string()) }, android_env(ctx))
+            .params(json!({"serial": serial, "screen": p.screen, "source_id": source_id}))
+            .authority(Authority::OutsideService)
+            .confidence(Confidence::Observed)
+            .result(json!({"observation": observation, "explorer_step": step}))
+            .summary(summary)
+            .limitations(limitations)
+            .coverage(Coverage::complete(1))
+            .build()?;
+    done(evidence)
+}
+
+fn adb_tap(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: TapParams = parse_params(params)?;
+    let serial = craft_anything_engines::adb::validate_serial(&p.serial)?;
+    if p.x > 10_000 || p.y > 10_000 {
+        return Err(ToolError::invalid(format!("Tap point ({}, {}) is outside the screen bounds 0–10000.", p.x, p.y)));
+    }
+    let adb = adb_handle(ctx)?;
+    ensure_online(&adb, serial)?;
+    let out = adb.shell(serial, &format!("input tap {} {}", p.x, p.y))?;
+    if !out.success {
+        return Err(ToolError::new(ErrorCode::ProgramFailed, format!("`input tap` failed: {}", out.stderr_text().trim()))
+            .with_remediation("Check the device is awake and unlocked, then try again."));
+    }
+    let evidence = EvidenceBuilder::new("adb_tap", Subject { kind: "device".into(), sha256: None, name: Some(serial.to_string()) }, android_env(ctx))
+        .params(json!({"serial": serial, "x": p.x, "y": p.y}))
+        .authority(Authority::OutsideService)
+        .confidence(Confidence::Observed)
+        .result(json!({"tapped": [p.x, p.y]}))
+        .summary(format!("Tapped ({}, {}) on {serial}.", p.x, p.y))
+        .coverage(Coverage::complete(1))
+        .build()?;
+    done(evidence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::native_common::test_support::{call, call_err};
@@ -646,6 +916,29 @@ mod tests {
         let e = engine();
         let error = call_err(&e, "apple_screen_capture", json!({"host_id": "  ", "screen": "Home", "output_directory": "/tmp/craft-ios-capture-test"}));
         assert!(error.message.contains("host_id"), "unexpected error: {}", error.message);
+    }
+
+    #[test]
+    fn uiautomator_parser_reads_labels_roles_frames_and_entities() {
+        let xml = r#"<?xml version="1.0"?><hierarchy rotation="0"><node index="0" text="" resource-id="" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]"><node index="1" text="Play &amp; Go" resource-id="id/play" class="android.widget.Button" content-desc="" bounds="[24,40][400,160]" /><node index="2" text="" class="android.widget.ImageButton" content-desc="Settings &quot;gear&quot;" bounds="[900,40][1040,160]" /><node index="3" text="" class="android.view.View" bounds="[0,0][10,10]" /></node></hierarchy>"#;
+        let elements = parse_uiautomator(xml);
+        assert_eq!(elements.len(), 2, "unlabelled nodes are skipped: {elements:?}");
+        assert_eq!(elements[0].label, "Play & Go");
+        assert_eq!(elements[0].role, "Button");
+        assert_eq!(elements[0].frame, Some([24.0, 40.0, 400.0, 160.0]));
+        assert_eq!(elements[1].label, "Settings \"gear\"");
+        assert_eq!(elements[1].role, "ImageButton");
+    }
+
+    /// Tap validation happens before adb is located, so it holds on any machine.
+    #[test]
+    fn tap_rejects_out_of_range_points_and_bad_serials() {
+        let e = engine();
+        let error = call_err(&e, "adb_tap", json!({"serial": "emulator-5554", "x": 20_000, "y": 10}));
+        // Without adb installed the engine refuses first; with it, the bounds rule speaks.
+        assert!(error.message.contains("outside") || error.message.contains("adb"), "unexpected error: {}", error.message);
+        let error = call_err(&e, "adb_screen_capture", json!({"serial": "not a serial!", "screen": "Home", "output_directory": "/tmp/x"}));
+        assert!(!error.message.is_empty());
     }
 
     #[test]

@@ -474,8 +474,8 @@ mod tests {
         assert!(compared.unknowns.iter().any(|unknown| unknown.contains("controls")), "unread hierarchy must be unknown: {:?}", compared.unknowns);
 
         let with_controls = vec![
-            UiElement { role: "button".into(), label: "Play".into(), value: None },
-            UiElement { role: "button".into(), label: "Library".into(), value: None },
+            UiElement { role: "button".into(), label: "Play".into(), value: None, frame: None },
+            UiElement { role: "button".into(), label: "Library".into(), value: None, frame: None },
         ];
         let compared = compare_screens(&studied, dir.path(), Some(&clone), &with_controls, 85.0);
         let controls_claim = compared.claims.iter().find(|claim| claim.title.contains("controls")).unwrap();

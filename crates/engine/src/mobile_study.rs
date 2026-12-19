@@ -57,7 +57,7 @@ pub struct StudySource {
 }
 
 /// One control or piece of text on a screen, as one source saw it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UiElement {
     /// What kind of control it is (`button`, `text`, `secure-field`, …).
@@ -67,6 +67,9 @@ pub struct UiElement {
     /// What it currently shows, when it shows a value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Its frame (`[x1, y1, x2, y2]`) when the source reported one, so a traversal can tap it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[f64; 4]>,
 }
 
 /// One network call a live session saw, with secrets already removed from the address.
@@ -80,7 +83,7 @@ pub struct NetworkEntry {
 }
 
 /// One source's account of one screen.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenObservation {
     /// The source this came from ([`StudySource::id`]).
@@ -736,7 +739,7 @@ mod tests {
     }
 
     fn element(role: &str, label: &str, value: Option<&str>) -> UiElement {
-        UiElement { role: role.into(), label: label.into(), value: value.map(Into::into) }
+        UiElement { role: role.into(), label: label.into(), value: value.map(Into::into), frame: None }
     }
 
     fn observation(source_id: &str, screen: &str) -> ScreenObservation {

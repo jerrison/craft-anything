@@ -142,6 +142,8 @@ pub const TOOLS: &[&str] = &[
     "adb_app_remove",
     "adb_app_launch",
     "adb_app_force_stop",
+    "adb_screen_capture",
+    "adb_tap",
     // An iPhone or simulator watched from outside, and the Study fused from what was seen.
     "apple_hosts_list",
     "apple_screen_capture",
