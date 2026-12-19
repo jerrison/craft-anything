@@ -142,6 +142,11 @@ pub const TOOLS: &[&str] = &[
     "adb_app_remove",
     "adb_app_launch",
     "adb_app_force_stop",
+    // An iPhone or simulator watched from outside, and the Study fused from what was seen.
+    "ios_hosts_list",
+    "ios_screen_capture",
+    "mobile_explorer_observe",
+    "mobile_study_fuse",
 ];
 
 /// Whether `id` runs in Clean room.

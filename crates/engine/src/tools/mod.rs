@@ -58,8 +58,10 @@ pub mod install_tools;
 pub mod application_tools;
 // Apple: Mach-O, code signing, plists, Swift, Interface Builder, asset catalogs, dyld.
 pub mod apple_tools;
+// Mobile live hosts (iOS simulators and devices), screen capture, and the fused Study.
 pub mod artifact_tools;
 pub mod js_tools;
+pub mod mobile_tools;
 // .NET assemblies (built-in ECMA-335 reader).
 pub mod managed_tools;
 pub mod web_tools;
@@ -149,6 +151,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(native_workflows::specs());
     v.extend(native_formats::specs());
     v.extend(apple_tools::specs());
+    v.extend(mobile_tools::specs());
     v.extend(android_tools::specs());
     v.extend(java_tools::specs());
     v.extend(adb_tools::specs());
