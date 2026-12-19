@@ -123,7 +123,7 @@ pub fn suggestions(kind: Option<TargetKind>) -> Vec<&'static str> {
         }
         Some(Managed | Jar | JavaClass) => vec!["What does this program do?", "What are its main parts?", "Does it talk to the internet?"],
         Some(Sqlite) => vec!["What does this app store?", "What tables are in here?", "Is anything sensitive saved in plain text?"],
-        Some(Apk | Dex) => vec!["What does this app do?", "What permissions does it ask for?", "Which servers does it talk to?", "Does it track me?"],
+        Some(Apk | Dex | Ipa) => vec!["What does this app do?", "What permissions does it ask for?", "Which servers does it talk to?", "Does it track me?"],
         Some(Asar | Script) => vec!["How is this app built?", "Which websites does it load?", "How do the window and the page talk to each other?"],
         Some(Wasm) => vec!["What does this module do?", "What does it need from the page?"],
         Some(Directory) => vec!["What's in this folder?", "Which file is the main program?", "How is this app put together?"],
