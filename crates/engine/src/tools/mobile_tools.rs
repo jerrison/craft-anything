@@ -22,7 +22,7 @@ use std::time::Duration;
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec(
-            "ios_hosts_list",
+            "apple_hosts_list",
             "iPhone hosts",
             "List the iOS hosts this computer can observe: simulators (`xcrun simctl list devices -j`) and paired devices (`xcrun devicectl list devices -j`), each with its id, name, kind and state. Needs macOS with the Xcode command-line tools; a missing tool is reported as a limitation, never as an empty list passed off as success.",
             "See which iPhones and simulators can be watched.",
@@ -30,21 +30,21 @@ pub fn specs() -> Vec<ToolSpec> {
             Effects::EVIDENCE | Effects::LAUNCHES_PROCESS,
             Requires::Nothing,
             schema_of::<Empty>,
-            ios_hosts_list,
+            apple_hosts_list,
         ),
         spec(
-            "ios_screen_capture",
+            "apple_screen_capture",
             "Photograph an iPhone screen",
-            "Observe one screen of the running app on a host from ios_hosts_list: for a simulator, a screenshot through `simctl io screenshot`; when a hierarchy JSON file from an on-host agent is given, its controls become the observation's elements. The observation is redacted (tokens, cookies, e-mail addresses and secure-field values never reach the Study) and classified for the explorer: sign-in, second-factor and paywall screens come back as a handoff to the person. Device screenshots are not available through stock Xcode tools and are reported as a limitation. Pair with mobile_explorer_observe to drive a traversal.",
+            "Observe one screen of the running app on a host from apple_hosts_list: for a simulator, a screenshot through `simctl io screenshot`; when a hierarchy JSON file from an on-host agent is given, its controls become the observation's elements. The observation is redacted (tokens, cookies, e-mail addresses and secure-field values never reach the Study) and classified for the explorer: sign-in, second-factor and paywall screens come back as a handoff to the person. Device screenshots are not available through stock Xcode tools and are reported as a limitation. Pair with app_explorer_observe to drive a traversal.",
             "Look at one screen of an iPhone app, safely.",
             Toolset::Apple,
             Effects::EVIDENCE | Effects::LAUNCHES_PROCESS | Effects::WRITES_FILESYSTEM,
             Requires::Nothing,
             schema_of::<CaptureParams>,
-            ios_screen_capture,
+            apple_screen_capture,
         ),
         spec(
-            "mobile_explorer_observe",
+            "app_explorer_observe",
             "Explorer: next screen",
             "The automatic explorer's decision for one screen, from its title and controls: continue driving, or hand over to the person (sign-in, second factor, paywall). State is passed in and returned (visited screens, a pending handoff); while handed over, every screen keeps handing over until resume=true. The explorer never asks for, stores or types credentials.",
             "Decide whether traversal may continue or must pause for the person.",
@@ -52,10 +52,10 @@ pub fn specs() -> Vec<ToolSpec> {
             Effects::EVIDENCE,
             Requires::Nothing,
             schema_of::<ExploreParams>,
-            mobile_explorer_observe,
+            app_explorer_observe,
         ),
         spec(
-            "mobile_study_fuse",
+            "app_study_fuse",
             "Fuse the mobile Study",
             "Fuse observations from every source (supplied pictures, live sessions, the package itself) into one Study: each observation is redacted first, then fused with provenance per fact, live observation winning conflicts and losing evidence retained. Reads the observations JSON array from observations_path, writes the fused Study to output_path, and reports every conflict.",
             "Merge everything learned about a phone app into one study.",
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<ToolSpec> {
             Effects::EVIDENCE | Effects::WRITES_FILESYSTEM,
             Requires::Nothing,
             schema_of::<FuseParams>,
-            mobile_study_fuse,
+            app_study_fuse,
         ),
     ]
 }
@@ -194,7 +194,7 @@ fn run_xcrun(ctx: &Ctx<'_>, args: &[&str]) -> Result<craft_anything_platform::pr
         .run()
 }
 
-fn ios_hosts_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn apple_hosts_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let _: Empty = parse_params(params)?;
     if !cfg!(target_os = "macos") {
         return Err(wrong_os());
@@ -232,7 +232,7 @@ fn ios_hosts_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let booted = hosts.iter().filter(|host| host.state.as_deref() == Some("Booted")).count();
     let locations: Vec<Location> = hosts.iter().map(|host| Location::new("device", &host.id).with_label(host.name.clone())).collect();
     let summary = format!("{} iOS host(s): {simulators} simulator(s), {devices} device(s), {booted} booted.", hosts.len());
-    let evidence = EvidenceBuilder::new("ios_hosts_list", Subject { kind: "engine".into(), sha256: None, name: Some("xcrun".into()) }, host_env(ctx))
+    let evidence = EvidenceBuilder::new("apple_hosts_list", Subject { kind: "engine".into(), sha256: None, name: Some("xcrun".into()) }, host_env(ctx))
         .params(json!({}))
         .authority(Authority::OutsideService)
         .confidence(Confidence::Observed)
@@ -296,7 +296,7 @@ fn collect_elements(value: &Value, depth: usize, elements: &mut Vec<UiElement>) 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CaptureParams {
-    /// Host id from ios_hosts_list (a simulator UDID or a device identifier).
+    /// Host id from apple_hosts_list (a simulator UDID or a device identifier).
     pub host_id: String,
     /// Whether the host is a simulator or a real device.
     #[serde(default = "default_host_kind")]
@@ -328,10 +328,10 @@ fn abs_dir(raw: &str, what: &str) -> Result<PathBuf, ToolError> {
     Ok(path)
 }
 
-fn ios_screen_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn apple_screen_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CaptureParams = parse_params(params)?;
     if p.host_id.trim().is_empty() {
-        return Err(ToolError::invalid("host_id must name a host from ios_hosts_list."));
+        return Err(ToolError::invalid("host_id must name a host from apple_hosts_list."));
     }
     if !cfg!(target_os = "macos") {
         return Err(wrong_os());
@@ -380,7 +380,7 @@ fn ios_screen_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
 
     if screenshot.is_none() && p.hierarchy_path.is_none() {
         return Err(ToolError::new(ErrorCode::ProgramFailed, "No screen was observed: the screenshot failed and no hierarchy was given.")
-            .with_remediation("Check the host is running (ios_hosts_list), or supply a hierarchy file from an on-host agent."));
+            .with_remediation("Check the host is running (apple_hosts_list), or supply a hierarchy file from an on-host agent."));
     }
 
     let source_id = p.source_id.filter(|id| !id.trim().is_empty()).unwrap_or_else(|| "ios-live".to_string());
@@ -403,7 +403,7 @@ fn ios_screen_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             p.host_id
         ),
     };
-    let evidence = EvidenceBuilder::new("ios_screen_capture", Subject { kind: "device".into(), sha256: None, name: Some(p.host_id.clone()) }, host_env(ctx))
+    let evidence = EvidenceBuilder::new("apple_screen_capture", Subject { kind: "device".into(), sha256: None, name: Some(p.host_id.clone()) }, host_env(ctx))
         .params(json!({"host_id": p.host_id, "kind": p.kind, "screen": p.screen, "source_id": source_id}))
         .authority(Authority::OutsideService)
         .confidence(Confidence::Observed)
@@ -440,7 +440,7 @@ struct ExploreParams {
     pub resume: bool,
 }
 
-fn mobile_explorer_observe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn app_explorer_observe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ExploreParams = parse_params(params)?;
     let mut explorer = Explorer { visited: p.visited, pending_handoff: p.pending_handoff };
     if p.resume {
@@ -453,15 +453,14 @@ fn mobile_explorer_observe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         ExplorerStep::Continue => format!("Explorer continues at {}.", p.screen),
         ExplorerStep::Handoff(reason) => format!("Explorer hands over at {} ({}); resume after the person passes.", p.screen, reason_words(reason)),
     };
-    let evidence =
-        EvidenceBuilder::new("mobile_explorer_observe", Subject { kind: "device".into(), sha256: None, name: Some(p.screen.clone()) }, host_env(ctx))
-            .params(json!({"screen": p.screen, "resume": p.resume}))
-            .authority(Authority::OutsideService)
-            .confidence(Confidence::Observed)
-            .result(json!({"step": step, "visited": explorer.visited, "pending_handoff": explorer.pending_handoff, "handed_over": explorer.handed_over()}))
-            .summary(summary)
-            .coverage(Coverage::complete(1))
-            .build()?;
+    let evidence = EvidenceBuilder::new("app_explorer_observe", Subject { kind: "device".into(), sha256: None, name: Some(p.screen.clone()) }, host_env(ctx))
+        .params(json!({"screen": p.screen, "resume": p.resume}))
+        .authority(Authority::OutsideService)
+        .confidence(Confidence::Observed)
+        .result(json!({"step": step, "visited": explorer.visited, "pending_handoff": explorer.pending_handoff, "handed_over": explorer.handed_over()}))
+        .summary(summary)
+        .coverage(Coverage::complete(1))
+        .build()?;
     done(evidence)
 }
 
@@ -476,7 +475,7 @@ struct FuseParams {
     pub output_path: String,
 }
 
-fn mobile_study_fuse(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn app_study_fuse(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: FuseParams = parse_params(params)?;
     let observations_file = abs_dir(&p.observations_path, "observations_path")?;
     let bytes = craft_anything_platform::fs::read_file_capped(&observations_file, MAX_HIERARCHY_BYTES)?;
@@ -504,7 +503,7 @@ fn mobile_study_fuse(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     }
     let summary = format!("Fused Study: {} screen(s) from {} source(s), {} conflict(s).", study.screens.len(), study.sources.len(), study.conflicts.len());
     let evidence =
-        EvidenceBuilder::new("mobile_study_fuse", Subject { kind: "study".into(), sha256: None, name: Some(output_path.display().to_string()) }, host_env(ctx))
+        EvidenceBuilder::new("app_study_fuse", Subject { kind: "study".into(), sha256: None, name: Some(output_path.display().to_string()) }, host_env(ctx))
             .params(json!({"observations_path": p.observations_path, "output_path": p.output_path, "sources": p.sources.len()}))
             .authority(Authority::OutsideService)
             .confidence(Confidence::Observed)
@@ -592,15 +591,15 @@ mod tests {
     #[test]
     fn explorer_tool_hands_over_at_sign_in_and_resumes() {
         let e = engine();
-        let at_gate = call(&e, "mobile_explorer_observe", json!({"screen": "Welcome back", "elements": [{"role": "secure-field", "label": "Password"}]}));
+        let at_gate = call(&e, "app_explorer_observe", json!({"screen": "Welcome back", "elements": [{"role": "secure-field", "label": "Password"}]}));
         assert_eq!(at_gate["result"]["step"]["handoff"], "sign-in");
         assert_eq!(at_gate["result"]["handed_over"], true);
 
-        let still = call(&e, "mobile_explorer_observe", json!({"screen": "Home", "visited": at_gate["result"]["visited"], "pending_handoff": "sign-in"}));
+        let still = call(&e, "app_explorer_observe", json!({"screen": "Home", "visited": at_gate["result"]["visited"], "pending_handoff": "sign-in"}));
         assert_eq!(still["result"]["step"]["handoff"], "sign-in", "a pending handoff sticks across screens");
 
         let resumed =
-            call(&e, "mobile_explorer_observe", json!({"screen": "Home", "visited": still["result"]["visited"], "pending_handoff": "sign-in", "resume": true}));
+            call(&e, "app_explorer_observe", json!({"screen": "Home", "visited": still["result"]["visited"], "pending_handoff": "sign-in", "resume": true}));
         assert_eq!(resumed["result"]["step"], "continue");
         assert_eq!(resumed["result"]["handed_over"], false);
     }
@@ -624,7 +623,7 @@ mod tests {
         let e = engine();
         let body = call(
             &e,
-            "mobile_study_fuse",
+            "app_study_fuse",
             json!({
                 "sources": [
                     {"id": "shots", "mode": InputMode::Supplied, "label": "supplied pictures"},
@@ -645,14 +644,14 @@ mod tests {
     #[test]
     fn capture_rejects_an_empty_host_id() {
         let e = engine();
-        let error = call_err(&e, "ios_screen_capture", json!({"host_id": "  ", "screen": "Home", "output_directory": "/tmp/craft-ios-capture-test"}));
+        let error = call_err(&e, "apple_screen_capture", json!({"host_id": "  ", "screen": "Home", "output_directory": "/tmp/craft-ios-capture-test"}));
         assert!(error.message.contains("host_id"), "unexpected error: {}", error.message);
     }
 
     #[test]
     fn fuse_rejects_relative_paths() {
         let e = engine();
-        let error = call_err(&e, "mobile_study_fuse", json!({"sources": [], "observations_path": "relative.json", "output_path": "/tmp/study.json"}));
+        let error = call_err(&e, "app_study_fuse", json!({"sources": [], "observations_path": "relative.json", "output_path": "/tmp/study.json"}));
         assert!(error.message.contains("absolute"), "unexpected error: {}", error.message);
     }
 }

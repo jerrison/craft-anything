@@ -153,6 +153,12 @@ engine = "godot"
 found_by = ["project.godot"]
 steps = "Use Godot (the editor is {editor}) with GDScript. Create the project in app/: project.godot (config_version=5, with run/main_scene set), scenes as .tscn text files and scripts as .gd files; Godot's files are plain text, so write scenes directly. Check it with `\"{editor}\" --headless --path app --import` and then `\"{editor}\" --headless --path app --quit-after 120`, and fix every SCRIPT ERROR or ERROR line."
 
+[[stack]]
+name = "SwiftUI"
+found_by = ["*.xcodeproj", "Package.swift"]
+asked_by = [" swiftui ", " swift ui ", " use swift ", " written in swift ", " in swiftui "]
+steps = "Use SwiftUI for the iPhone app. Create the Xcode project directly in app/: a .xcodeproj whose single scheme is named after the project (the project's file stem), Swift sources under app/, and one app target for iOS. Build from app/ with `xcodebuild build -project <project> -scheme <stem> -destination \"generic/platform=iOS Simulator\"` until it succeeds; the built .app must install and launch in the iOS Simulator on its first studied screen with no sign-in, paywall or network needed (use local stand-in data shaped like the studied screens). Recreate every studied screen in capture/study.json as a SwiftUI view whose visible text and controls match the fused screen; where the Study reports a conflict, follow the live account and keep the other in mind."
+
 [[library]]
 name = "shadcn/ui"
 asked_by = [" shadcn ", " shadcnui "]
