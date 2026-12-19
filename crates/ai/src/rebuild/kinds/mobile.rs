@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 pub struct MobileKind;
 
 /// What every mobile brief asks for, so the gate and the Study mean the same thing.
-pub const STUDY_BRIEF: &str = "This is a phone app. capture/study.json is the fused Study: every screen the original has, with its picture, its controls and their values, and where each fact was seen. Recreate every studied screen in app/ with the same visible text and controls. Where the Study reports a conflict, two sources disagreed: follow the live account (the losing evidence is kept in the Study for reference). Secrets are already removed from the Study; never ask for, store or type credentials — a sign-in or paywall screen is reproduced as a screen with local stand-in state, not a real account. After each build Craft Anything builds the clone, runs it in the iOS Simulator and compares the launched screen with the studied screens; fix every mismatch it reports and build again until the checks pass.";
+pub const STUDY_BRIEF: &str = "This is a phone app. capture/study.json is the fused Study: every screen the original has, with its picture, its controls and their values, and where each fact was seen. Recreate every studied screen in app/ with the same visible text and controls. Where the Study reports a conflict, two sources disagreed: follow the live account (the losing evidence is kept in the Study for reference). Secrets are already removed from the Study; never ask for, store or type credentials — a sign-in or paywall screen is reproduced as a screen with local stand-in state, not a real account. After each build Craft Anything builds the clone, runs it in the iOS Simulator or on an Android emulator or device, and compares the launched screen with the studied screens; fix every mismatch it reports and build again until the checks pass.";
 
 impl MobileKind {
     pub const ID: &'static str = "mobile";
@@ -21,6 +21,23 @@ impl MobileKind {
 
 /// Words that ask for a phone app by name.
 const PHONE_WORDS: &[&str] = &[" iphone app ", " ios app ", " android app ", " mobile app ", " phone app ", " ipa ", " apk "];
+
+/// Words that ask for the Android stack by name.
+const COMPOSE_WORDS: &[&str] = &[" jetpack compose ", " compose android ", " android compose ", " kotlin android "];
+
+/// Whether detection context points at Android (words, or an `.apk` target).
+fn is_android_cx(cx: &DetectCx) -> bool {
+    if COMPOSE_WORDS.iter().any(|word| cx.words.contains(word)) || cx.words.contains(" android app ") || cx.words.contains(" apk ") {
+        return true;
+    }
+    matches!(cx.target, TargetRef::Local { path } if path.to_string_lossy().to_lowercase().ends_with(".apk"))
+}
+
+/// Whether this project is an Android clone (its stack, or an `.apk` target).
+fn is_android_project(ws: &Workspace) -> bool {
+    ws.manifest.stack == "Jetpack Compose"
+        || matches!(&ws.manifest.target, TargetRef::Local { path } if path.to_string_lossy().to_lowercase().ends_with(".apk"))
+}
 
 impl TargetKind for MobileKind {
     fn id(&self) -> &'static str {
@@ -47,7 +64,7 @@ impl TargetKind for MobileKind {
                 offer(85);
             }
         }
-        if cx.stack == "SwiftUI" {
+        if cx.stack == "SwiftUI" || cx.stack == "Jetpack Compose" {
             offer(80);
         }
         if PHONE_WORDS.iter().any(|word| cx.words.contains(word)) {
@@ -59,12 +76,18 @@ impl TargetKind for MobileKind {
         best
     }
 
-    fn default_stack(&self, _cx: &DetectCx) -> &'static str {
-        "SwiftUI"
+    fn default_stack(&self, cx: &DetectCx) -> &'static str {
+        if is_android_cx(cx) { "Jetpack Compose" } else { "SwiftUI" }
     }
 
     fn named_stack(&self, cx: &DetectCx) -> Option<&'static str> {
-        if cx.words.contains(" swiftui ") || cx.words.contains(" swift ui ") { Some("SwiftUI") } else { None }
+        if cx.words.contains(" swiftui ") || cx.words.contains(" swift ui ") {
+            Some("SwiftUI")
+        } else if COMPOSE_WORDS.iter().any(|word| cx.words.contains(word)) {
+            Some("Jetpack Compose")
+        } else {
+            None
+        }
     }
 
     fn goal(&self) -> &'static str {
@@ -93,8 +116,8 @@ impl TargetKind for MobileKind {
         false
     }
 
-    fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
-        vec![Box::new(SimulatorReadyCheck)]
+    fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
+        if is_android_project(ws) { vec![Box::new(EmulatorReadyCheck)] } else { vec![Box::new(SimulatorReadyCheck)] }
     }
 }
 
@@ -205,8 +228,59 @@ fn run_gate_program(cx: &CheckCx, program: &Path, args: &[String], timeout_secs:
 }
 
 fn failed(cx: &CheckCx, note: String, unknowns: Vec<String>) -> Result<CheckResult, ToolError> {
-    let _ = cx;
-    Ok(CheckResult { unknowns, ..CheckResult::new(SimulatorReadyCheck::ID, cx.round, false, note) })
+    failed_id(SimulatorReadyCheck::ID, cx, note, unknowns)
+}
+
+fn failed_id(id: &str, cx: &CheckCx, note: String, unknowns: Vec<String>) -> Result<CheckResult, ToolError> {
+    Ok(CheckResult { unknowns, ..CheckResult::new(id, cx.round, false, note) })
+}
+
+/// Load the fused Study both Ready gates compare against, or the failed result that says
+/// why there is nothing to compare yet.
+fn load_gate_study(cx: &CheckCx, capture: &Path, id: &str) -> Result<FusedStudy, CheckResult> {
+    let study_path = capture.join("study.json");
+    let study: FusedStudy = match std::fs::read(&study_path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(study) => study,
+            Err(error) => {
+                return Err(CheckResult {
+                    unknowns: vec!["studied screens".into()],
+                    ..CheckResult::new(
+                        id,
+                        cx.round,
+                        false,
+                        format!(
+                            "The Study at capture/study.json could not be read ({error}), so no screen can be compared. Re-run the study, then build again."
+                        ),
+                    )
+                });
+            }
+        },
+        Err(_) => {
+            return Err(CheckResult {
+                unknowns: vec!["studied screens".into()],
+                ..CheckResult::new(
+                    id,
+                    cx.round,
+                    false,
+                    "Nothing has been studied yet (capture/study.json is missing), so no screen can be compared. Study the original first, then build again."
+                        .to_string(),
+                )
+            });
+        }
+    };
+    if study.screens.is_empty() {
+        return Err(CheckResult {
+            unknowns: vec!["studied screens".into()],
+            ..CheckResult::new(
+                id,
+                cx.round,
+                false,
+                "The Study holds no screens, so the clone has nothing to match. Study the original's screens first, then build again.".to_string(),
+            )
+        });
+    }
+    Ok(study)
 }
 
 /// The Ready gate for a phone clone: build with Xcode, install and launch in the iOS
@@ -226,36 +300,10 @@ impl Check for SimulatorReadyCheck {
 
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
         let capture = cx.ws.capture_dir();
-        let study_path = capture.join("study.json");
-        let study: FusedStudy = match std::fs::read(&study_path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(study) => study,
-                Err(error) => {
-                    return failed(
-                        cx,
-                        format!(
-                            "The Study at capture/study.json could not be read ({error}), so no screen can be compared. Re-run the study, then build again."
-                        ),
-                        vec!["studied screens".into()],
-                    );
-                }
-            },
-            Err(_) => {
-                return failed(
-                    cx,
-                    "Nothing has been studied yet (capture/study.json is missing), so no screen can be compared. Study the original first, then build again."
-                        .into(),
-                    vec!["studied screens".into()],
-                );
-            }
+        let study = match load_gate_study(cx, &capture, Self::ID) {
+            Ok(study) => study,
+            Err(result) => return Ok(result),
         };
-        if study.screens.is_empty() {
-            return failed(
-                cx,
-                "The Study holds no screens, so the clone has nothing to match. Study the original's screens first, then build again.".into(),
-                vec!["studied screens".into()],
-            );
-        }
 
         let Some(xcodebuild) = craft_anything_platform::which::which("xcodebuild") else {
             return failed(
@@ -370,6 +418,192 @@ impl Check for SimulatorReadyCheck {
             ..CheckResult::new(self.id(), cx.round, true, note)
         })
     }
+}
+
+/// The Ready gate for an Android clone, the mirror of the Simulator gate: build the debug
+/// APK with Gradle, install and launch it on an attached emulator or device, photograph
+/// and read the launched screen through `adb_screen_capture` (stock `uiautomator` hierarchy
+/// included), and compare it with every studied screen. Unbuilt, unlaunched or uncompared
+/// is reported plainly, never as ready.
+pub struct EmulatorReadyCheck;
+
+impl EmulatorReadyCheck {
+    pub const ID: &'static str = "mobile_emulator_ready";
+}
+
+impl Check for EmulatorReadyCheck {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        let capture = cx.ws.capture_dir();
+        let study = match load_gate_study(cx, &capture, Self::ID) {
+            Ok(study) => study,
+            Err(result) => return Ok(result),
+        };
+        let app_dir = cx.ws.app_dir();
+        let gradlew = app_dir.join("gradlew");
+        let gradle = if gradlew.is_file() { Some(gradlew) } else { craft_anything_platform::which::which("gradle") };
+        let Some(gradle) = gradle else {
+            return failed_id(
+                Self::ID,
+                cx,
+                "Gradle was not found (no gradlew in app/ and no gradle on PATH), so the clone cannot be built. Install a JDK and Gradle, or add the Gradle wrapper to app/, then build again.".into(),
+                vec!["built with Gradle".into()],
+            );
+        };
+        let (built, build_out) = match run_gate_program(cx, &gradle, &["-p".into(), app_dir.display().to_string(), "assembleDebug".into()], 900) {
+            Ok(pair) => pair,
+            Err(error) => return failed_id(Self::ID, cx, format!("The Gradle build could not start: {}", error.message), vec!["built with Gradle".into()]),
+        };
+        if !built {
+            return failed_id(Self::ID, cx, format!("Build failed: {}", tail_lines(&build_out, 6)), vec!["built with Gradle".into()]);
+        }
+        let Some(apk) = find_debug_apk(&app_dir) else {
+            return failed_id(Self::ID, cx, "The build succeeded but produced no debug APK to install.".into(), vec!["installed on the emulator".into()]);
+        };
+
+        let serial = match android_host(cx) {
+            Ok(serial) => serial,
+            Err(note) => return failed_id(Self::ID, cx, note, vec!["run on an emulator or device".into()]),
+        };
+        if let Err(error) = cx.call("adb_app_install", json!({"serial": serial, "apk_path": apk.display().to_string(), "replace": true})) {
+            return failed_id(
+                Self::ID,
+                cx,
+                format!("The clone could not be installed on {serial}: {}", error.message),
+                vec!["installed on the emulator".into()],
+            );
+        }
+        let package = match cx.call("android_package_show", json!({"path": apk.display().to_string()})) {
+            Ok(ToolOutput::Evidence(evidence)) => find_package(&evidence.result),
+            _ => None,
+        };
+        let Some(package) = package else {
+            return failed_id(
+                Self::ID,
+                cx,
+                "The APK's package name could not be read, so the clone cannot be launched.".into(),
+                vec!["launched on the emulator".into()],
+            );
+        };
+        if let Err(error) = cx.call("adb_app_launch", json!({"serial": serial, "package": package})) {
+            return failed_id(Self::ID, cx, format!("The clone did not launch on {serial}: {}", error.message), vec!["launched on the emulator".into()]);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let round_dir = cx.ws.root.join("checks").join(format!("round-{}", cx.round));
+        std::fs::create_dir_all(&round_dir).map_err(|error| ToolError::io(round_dir.display(), error))?;
+        let (shot, elements, capture_failed) = match cx
+            .call("adb_screen_capture", json!({"serial": serial, "screen": "launch", "output_directory": round_dir.display().to_string()}))
+        {
+            Ok(ToolOutput::Evidence(evidence)) => {
+                let observation = &evidence.result["observation"];
+                let shot = observation
+                    .get("screenshot")
+                    .and_then(Value::as_str)
+                    .and_then(|path| std::fs::read(path).ok())
+                    .and_then(|bytes| decode_picture(&bytes).ok());
+                let elements: Vec<UiElement> = serde_json::from_value(observation.get("elements").cloned().unwrap_or_else(|| json!([]))).unwrap_or_default();
+                (shot, elements, false)
+            }
+            _ => (None, Vec::new(), true),
+        };
+
+        let bar = cx.build_settings().good_enough;
+        let mut comparison = compare_screens(&study.screens, &capture, shot.as_ref(), &elements, bar);
+        if capture_failed {
+            comparison.unknowns.push("the launched screen could not be photographed or read on the device".into());
+        }
+        let matched_note = comparison
+            .matched
+            .as_ref()
+            .map_or_else(|| "No studied screen matched the launched screen.".to_string(), |key| format!("The launched screen matches “{key}”."));
+        let unknown_note =
+            if comparison.unknowns.is_empty() { String::new() } else { format!(" {} thing(s) could not be compared.", comparison.unknowns.len()) };
+        let note = format!("Built and ran on Android ({serial}). {matched_note}{unknown_note}");
+        let artifacts = round_dir.join("adb-launch.png");
+        let artifacts =
+            if artifacts.is_file() { vec![artifacts.strip_prefix(&cx.ws.root).map_or_else(|_| artifacts.clone(), Path::to_path_buf)] } else { Vec::new() };
+        Ok(CheckResult {
+            artifacts,
+            similarity: comparison.similarity,
+            good_enough: Some(bar),
+            claims: comparison.claims,
+            unknowns: comparison.unknowns,
+            ..CheckResult::new(self.id(), cx.round, true, note)
+        })
+    }
+}
+
+/// The debug APK a Gradle build produced, searched a few folders down (the app module's
+/// `build/outputs/apk/debug/`), first in name order for determinism.
+fn find_debug_apk(app_dir: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+        if depth == 0 || found.len() >= 64 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let joined = path.join("build/outputs/apk/debug");
+                if joined.is_dir() {
+                    if let Ok(apks) = std::fs::read_dir(&joined) {
+                        found.extend(apks.flatten().map(|entry| entry.path()).filter(|candidate| candidate.extension().is_some_and(|ext| ext == "apk")));
+                    }
+                }
+                walk(&path, depth - 1, found);
+            }
+        }
+    }
+    let mut found = vec![app_dir.join("build/outputs/apk/debug")];
+    let mut apks: Vec<PathBuf> = found
+        .drain(..)
+        .filter(|dir| dir.is_dir())
+        .flat_map(|dir| std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "apk"))
+        .collect();
+    walk(app_dir, 3, &mut apks);
+    apks.sort();
+    apks.into_iter().next()
+}
+
+/// The first `package` string in an `android_package_show` result, wherever the manifest
+/// account keeps it.
+fn find_package(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(entries) => {
+            if let Some(package) = entries.get("package").and_then(Value::as_str).filter(|name| name.contains('.')) {
+                return Some(package.to_string());
+            }
+            entries.values().find_map(find_package)
+        }
+        Value::Array(items) => items.iter().find_map(find_package),
+        _ => None,
+    }
+}
+
+/// The first online Android host serial, preferring an emulator, through the engine's own
+/// device list. The error note says plainly when adb or a host is missing.
+fn android_host(cx: &CheckCx) -> Result<String, String> {
+    let output = cx.call("adb_devices_find", json!({})).map_err(|error| error.message)?;
+    let ToolOutput::Evidence(evidence) = output else {
+        return Err("Android devices could not be listed.".into());
+    };
+    let Some(devices) = evidence.result.get("devices").and_then(Value::as_array) else {
+        return Err("Android devices could not be listed.".into());
+    };
+    let online = |device: &Value| device.get("state").and_then(Value::as_str) == Some("device");
+    let serial_of = |device: &Value| device.get("serial").and_then(Value::as_str).map(str::to_string);
+    devices
+        .iter()
+        .find(|device| online(device) && device.get("serial").and_then(Value::as_str).is_some_and(|serial| serial.starts_with("emulator-")))
+        .and_then(serial_of)
+        .or_else(|| devices.iter().find(|device| online(device)).and_then(serial_of))
+        .ok_or_else(|| {
+            "No Android emulator or device is attached and online. Start an emulator (or connect a phone with USB debugging), then build again.".to_string()
+        })
 }
 
 /// The first usable Simulator host id, preferring a booted one, through the engine's own
@@ -526,6 +760,54 @@ mod tests {
         assert_eq!(study.screens.len(), 2, "one screen per supplied picture: {:?}", study.screens.iter().map(|s| &s.key).collect::<Vec<_>>());
         assert!(study.sources.iter().any(|source| source.id == "supplied"));
         assert!(study.screens.iter().all(|screen| !screen.screenshots.is_empty()));
+    }
+
+    #[test]
+    fn an_apk_target_is_detected_as_mobile_on_the_android_stack() {
+        let target = TargetRef::Local { path: PathBuf::from("/tmp/Demo.apk") };
+        let registry = KindRegistry::default();
+        let (kind, stack) = registry.choose("clone this", &target, false).unwrap();
+        assert_eq!(kind.id(), "mobile");
+        assert_eq!(stack, "Jetpack Compose");
+        let words = DetectCx::new("rebuild this Android app with Jetpack Compose", &TargetRef::None, "");
+        assert_eq!(MobileKind.default_stack(&words), "Jetpack Compose");
+        assert_eq!(MobileKind.named_stack(&words), Some("Jetpack Compose"));
+    }
+
+    #[test]
+    fn android_projects_bring_the_emulator_gate_not_the_simulator_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Demo", "clone this Android app", TargetRef::Local { path: PathBuf::from("/tmp/Demo.apk") }).unwrap();
+        ws.manifest.stack = "Jetpack Compose".into();
+        let checks = MobileKind.checks(&ws);
+        assert_eq!(checks.iter().map(|check| check.id()).collect::<Vec<_>>(), ["mobile_emulator_ready"]);
+    }
+
+    #[test]
+    fn debug_apk_is_found_in_the_module_output_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug = dir.path().join("app/build/outputs/apk/debug");
+        std::fs::create_dir_all(&debug).unwrap();
+        std::fs::write(debug.join("app-debug.apk"), b"apk").unwrap();
+        assert_eq!(find_debug_apk(dir.path()).map(|path| path.file_name().unwrap().to_string_lossy().into_owned()), Some("app-debug.apk".into()));
+        assert!(find_debug_apk(&dir.path().join("missing")).is_none());
+    }
+
+    /// Without a Gradle project the emulator gate fails plainly naming Gradle, instead of
+    /// reporting readiness.
+    #[test]
+    fn emulator_gate_fails_plainly_without_a_gradle_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "Demo", "clone this Android app", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.capture_dir()).unwrap();
+        let study = FusedStudy { sources: Vec::new(), screens: vec![studied_screen("home", &dir.path().join("home.png"), &[])], conflicts: Vec::new() };
+        std::fs::write(ws.capture_dir().join("study.json"), serde_json::to_string(&study).unwrap()).unwrap();
+        let worker = crate::rebuild::tests::check_worker(&ws, false);
+        let mut cx = CheckCx { worker: &worker, ws: &ws, round: 1, until: None };
+        let result = EmulatorReadyCheck.run(&mut cx).unwrap();
+        assert!(!result.passed);
+        assert!(!result.good(85.0));
+        assert!(result.note.contains("Gradle"), "unexpected note: {}", result.note);
     }
 
     /// Study in Deep mode reads the .ipa bundle: display name and bundle id become

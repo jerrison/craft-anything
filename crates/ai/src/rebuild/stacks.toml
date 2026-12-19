@@ -159,6 +159,13 @@ found_by = ["*.xcodeproj", "Package.swift"]
 asked_by = [" swiftui ", " swift ui ", " use swift ", " written in swift ", " in swiftui "]
 steps = "Use SwiftUI for the iPhone app. Create the Xcode project directly in app/: a .xcodeproj whose single scheme is named after the project (the project's file stem), Swift sources under app/, and one app target for iOS. Build from app/ with `xcodebuild build -project <project> -scheme <stem> -destination \"generic/platform=iOS Simulator\"` until it succeeds; the built .app must install and launch in the iOS Simulator on its first studied screen with no sign-in, paywall or network needed (use local stand-in data shaped like the studied screens). Recreate every studied screen in capture/study.json as a SwiftUI view whose visible text and controls match the fused screen; where the Study reports a conflict, follow the live account and keep the other in mind."
 
+[[stack]]
+name = "Jetpack Compose"
+toolchains = ["Gradle"]
+found_by = ["build.gradle.kts"]
+asked_by = [" jetpack compose ", " compose android ", " android compose ", " kotlin android "]
+steps = "Use Jetpack Compose (Kotlin) for the Android app. Put the Gradle project directly in app/: settings.gradle.kts, a root build.gradle.kts with the Compose plugin and BOM, and one app module (app/app/) whose build.gradle.kts sets the applicationId and compileSdk, with MainActivity (a ComponentActivity hosting the Compose UI) and AndroidManifest.xml under app/app/src/main/. Build from app/ with `./gradlew assembleDebug` (create the wrapper with `gradle wrapper` first when Gradle is installed) until it succeeds; the debug APK must install and launch on an Android emulator on its first studied screen with no sign-in, paywall or network needed (local stand-in data shaped like the studied screens). Recreate every studied screen in capture/study.json as a Compose UI whose visible text and controls match the fused screen; where the Study reports a conflict, follow the live account."
+
 [[library]]
 name = "shadcn/ui"
 asked_by = [" shadcn ", " shadcnui "]

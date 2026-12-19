@@ -20,7 +20,7 @@ mod website_language;
 pub use app::{AppKind, CONSOLE_BRIEF, RUNS_BRIEF};
 pub use game::{CreditsCheck, GameKind};
 pub use mechanics::MechanicsCheck;
-pub use mobile::{MobileKind, SimulatorReadyCheck};
+pub use mobile::{EmulatorReadyCheck, MobileKind, SimulatorReadyCheck};
 pub use runs::RunsCheck;
 pub use screenshot::ScreenshotCheck;
 pub use self_test::SelfTestCheck;

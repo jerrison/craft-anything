@@ -570,13 +570,13 @@ fn binary_observation(path: &Path, extract_to: &Path) -> Result<(StudySource, Sc
         let name = plist_string(&dict, "CFBundleDisplayName").or_else(|| plist_string(&dict, "CFBundleName")).unwrap_or("App").to_string();
         let mut elements = Vec::new();
         if let Some(bundle_id) = plist_string(&dict, "CFBundleIdentifier") {
-            elements.push(UiElement { role: "bundle-id".into(), label: bundle_id.to_string(), value: None });
+            elements.push(UiElement { role: "bundle-id".into(), label: bundle_id.to_string(), value: None, frame: None });
         }
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
                 let entry_name = entry.file_name().to_string_lossy().into_owned();
                 if entry_name.ends_with(".nib") || entry_name.ends_with(".storyboardc") {
-                    elements.push(UiElement { role: "screen-file".into(), label: entry_name, value: None });
+                    elements.push(UiElement { role: "screen-file".into(), label: entry_name, value: None, frame: None });
                 }
             }
         }
@@ -607,12 +607,17 @@ fn binary_observation(path: &Path, extract_to: &Path) -> Result<(StudySource, Sc
         };
         let name = plist_string(&dict, "CFBundleDisplayName").or_else(|| plist_string(&dict, "CFBundleName")).unwrap_or("App").to_string();
         if let Some(bundle_id) = plist_string(&dict, "CFBundleIdentifier") {
-            elements.push(UiElement { role: "bundle-id".into(), label: bundle_id.to_string(), value: None });
+            elements.push(UiElement { role: "bundle-id".into(), label: bundle_id.to_string(), value: None, frame: None });
         }
         for entry in &archive.entries {
             let rest = entry.name.strip_prefix("Payload/").unwrap_or(&entry.name);
             if (entry.name.ends_with(".nib") || entry.name.ends_with(".storyboardc")) && rest.starts_with(&bundle) {
-                elements.push(UiElement { role: "screen-file".into(), label: entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string(), value: None });
+                elements.push(UiElement {
+                    role: "screen-file".into(),
+                    label: entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string(),
+                    value: None,
+                    frame: None,
+                });
             }
         }
         extracted = extract_entries(&bytes, &archive, extract_to, &format!("Payload/{bundle}/"), &mut total_bytes)?;
@@ -624,10 +629,15 @@ fn binary_observation(path: &Path, extract_to: &Path) -> Result<(StudySource, Sc
             return Err("no AndroidManifest.xml".into());
         }
         let layouts = archive.entries.iter().filter(|entry| entry.name.starts_with("res/layout") && entry.name.ends_with(".xml")).count();
-        elements.push(UiElement { role: "layouts".into(), label: format!("{layouts} layout file(s)"), value: None });
+        elements.push(UiElement { role: "layouts".into(), label: format!("{layouts} layout file(s)"), value: None, frame: None });
         for entry in &archive.entries {
             if entry.name.starts_with("res/layout") && entry.name.ends_with(".xml") {
-                elements.push(UiElement { role: "screen-file".into(), label: entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string(), value: None });
+                elements.push(UiElement {
+                    role: "screen-file".into(),
+                    label: entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string(),
+                    value: None,
+                    frame: None,
+                });
             }
         }
         extracted = extract_entries(&bytes, &archive, extract_to, "", &mut total_bytes)?;
